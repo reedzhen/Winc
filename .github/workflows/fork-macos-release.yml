@@ -1,0 +1,281 @@
+name: Fork · macOS Project Tabs Release
+
+# Builds ad-hoc signed macOS DMG packages for the community macOS project tabs fork.
+# Never runs on the upstream DEEIX-AI/Winc repository.
+# Official Sparkle update feeds are intentionally omitted so in-app updates do not overwrite
+# fork builds with upstream releases.
+
+on:
+  push:
+    branches:
+      - feat/macos-project-tabs
+    tags:
+      - "tabs-v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub Release (builds both arm64 and x64)"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Release tag when publish_release is true (defaults to tabs-v<VERSION>)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-macos-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  prepare:
+    name: Prepare build matrix
+    if: github.repository != 'DEEIX-AI/Winc'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      should_publish: ${{ steps.plan.outputs.should_publish }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Determine build plan
+        id: plan
+        env:
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          [[ -n "$version" ]] || { echo "::error::VERSION file is empty"; exit 1; }
+
+          should_publish=false
+          release_tag=""
+
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            should_publish=true
+            release_tag="$GITHUB_REF_NAME"
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$INPUT_PUBLISH_RELEASE" == "true" ]]; then
+            should_publish=true
+            release_tag="${INPUT_RELEASE_TAG:-tabs-v${version}}"
+          fi
+
+          if [[ "$should_publish" == "true" ]]; then
+            if [[ ! "$release_tag" =~ ^[0-9A-Za-z._-]+$ ]]; then
+              echo "::error::Invalid release_tag: ${release_tag}"
+              exit 1
+            fi
+            matrix='{"include":[{"arch":"arm64","target":"aarch64-apple-darwin","binary_arch":"arm64"},{"arch":"x64","target":"x86_64-apple-darwin","binary_arch":"x86_64"}]}'
+          else
+            matrix='{"include":[{"arch":"arm64","target":"aarch64-apple-darwin","binary_arch":"arm64"}]}'
+          fi
+
+          {
+            echo "version=${version}"
+            echo "should_publish=${should_publish}"
+            echo "release_tag=${release_tag}"
+            echo "matrix=${matrix}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: macOS (${{ matrix.arch }})
+    needs: prepare
+    if: github.repository != 'DEEIX-AI/Winc'
+    # Matches upstream .github/workflows/release.yml: Apple Silicon macos-26 builds native arm64
+    # and cross-compiles x86_64-apple-darwin with Xcode's universal macOS SDK.
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+      BINARY_ARCH: ${{ matrix.binary_arch }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: ./.github/actions/build-setup
+        with:
+          target: ${{ env.TARGET }}
+          source-sha: ${{ github.sha }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fork-macos-${{ matrix.arch }}
+          save-if: ${{ github.ref == 'refs/heads/feat/macos-project-tabs' }}
+
+      - name: Compile release binaries
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+
+      - name: Bundle and ad-hoc sign winc.app
+        run: |
+          set -euo pipefail
+          # Explicitly keep official Sparkle update feeds disabled in fork builds.
+          unset WINC_UPDATE_CHANNELS WINC_UPDATE_PUBLIC_KEY WINC_UPDATE_PRIVATE_KEY
+
+          cargo xtask app --target "$TARGET" --no-build
+
+          APP_PATH="target/${TARGET}/release/bundle/winc.app"
+          [[ -d "$APP_PATH" ]] || { echo "::error::Missing bundled app at ${APP_PATH}"; exit 1; }
+
+          if ! codesign --verify --deep --strict "$APP_PATH"; then
+            codesign --force --deep --sign - "$APP_PATH"
+            codesign --verify --deep --strict "$APP_PATH"
+          fi
+
+      - name: Verify bundle metadata and Sparkle feed state
+        run: |
+          set -euo pipefail
+          APP_PATH="target/${TARGET}/release/bundle/winc.app"
+
+          for bin in "$APP_PATH/Contents/MacOS/winc" "$APP_PATH/Contents/MacOS/winc-pty"; do
+            got_arch="$(lipo -archs "$bin")"
+            [[ "$got_arch" == "$BINARY_ARCH" ]] || {
+              echo "::error::${bin} arch is '${got_arch}', expected '${BINARY_ARCH}'"
+              exit 1
+            }
+          done
+
+          for notice in LICENSE NOTICE; do
+            [[ -f "$APP_PATH/Contents/Resources/${notice}" ]] || {
+              echo "::error::Missing ${notice} inside app bundle"
+              exit 1
+            }
+          done
+
+          if grep -qE 'SUFeedURL|WincUpdateFeeds' "$APP_PATH/Contents/Info.plist"; then
+            echo "::error::Sparkle update feed unexpectedly enabled in Info.plist"
+            exit 1
+          fi
+
+      - name: Build and verify DMG
+        run: |
+          set -euo pipefail
+          APP_PATH="target/${TARGET}/release/bundle/winc.app"
+          DMG_DIR="${RUNNER_TEMP}/release-assets"
+          DMG_PATH="${DMG_DIR}/Winc-${VERSION}-tabs-macos-${ARCH}.dmg"
+
+          mkdir -p "$DMG_DIR"
+          cargo xtask dmg --app "$APP_PATH" --output "$DMG_PATH"
+          hdiutil verify -quiet "$DMG_PATH"
+          ls -lh "$DMG_PATH"
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: winc-tabs-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release-assets/*.dmg
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    if: >-
+      github.repository != 'DEEIX-AI/Winc'
+      && needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+    steps:
+      - name: Download built DMGs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: winc-tabs-macos-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          for arch in arm64 x64; do
+            dmg="Winc-${VERSION}-tabs-macos-${arch}.dmg"
+            [[ -s "$dmg" ]] || { echo "::error::Missing expected asset ${dmg}"; exit 1; }
+          done
+          LC_ALL=C sha256sum "Winc-${VERSION}-tabs-macos-arm64.dmg" "Winc-${VERSION}-tabs-macos-x64.dmg" \
+            | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Write release notes
+        run: |
+          set -euo pipefail
+          cat > "${RUNNER_TEMP}/release-notes.md" <<EOF
+          > **Unofficial Community Fork / 非官方社区分支**：本构建基于开源项目 **[DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc)**（官网 [winc.si](https://winc.si)）稳定版 \`v${VERSION}\` 构建，核心架构与绝大部分代码版权归 DEEIX-AI 原作者团队所有，严格遵循 \`GPL-3.0-or-later\` 开源协议。如不需要 macOS 多项目顶部标签页，强烈建议前往原仓库下载官方版本并支持原作者。
+
+          ### 下载 / Downloads
+
+          | 架构 / Architecture | 安装包 / Asset |
+          | --- | --- |
+          | macOS · Apple Silicon (M 系列) | \`Winc-${VERSION}-tabs-macos-arm64.dmg\` |
+          | macOS · Intel (x86_64) | \`Winc-${VERSION}-tabs-macos-x64.dmg\` |
+          | SHA-256 校验文件 / Checksums | \`SHA256SUMS.txt\` |
+
+          ### 首次打开说明（macOS Gatekeeper）
+
+          本安装包由 GitHub Actions 自动构建并进行 ad-hoc 签名，未经 Apple Developer ID 公证。将 \`winc.app\` 拖入 \`/Applications\` 后，首次打开如提示「无法验证开发者」或「已损坏」，请在终端执行以下命令放行：
+
+          \`\`\`bash
+          xattr -dr com.apple.quarantine /Applications/winc.app
+          \`\`\`
+
+          校验下载文件完整性（可选）：
+
+          \`\`\`bash
+          shasum -a 256 -c SHA256SUMS.txt
+          \`\`\`
+
+          ### 说明
+
+          - 本构建刻意关闭了官方 Sparkle 应用内更新通道，避免误点更新后被官方原版覆盖。
+          - 完整功能说明、快捷键与本地编译方式请见仓库内的 \`FORK_MACOS_TABS.md\`。
+          EOF
+
+      - name: Create or update GitHub Release
+        run: |
+          set -euo pipefail
+          TITLE="Winc ${VERSION} · macOS Project Tabs (${RELEASE_TAG})"
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          ASSETS=(
+            "release-assets/Winc-${VERSION}-tabs-macos-arm64.dmg"
+            "release-assets/Winc-${VERSION}-tabs-macos-x64.dmg"
+            "release-assets/SHA256SUMS.txt"
+          )
+
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --repo "$GH_REPO" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --title "$TITLE" --notes-file "$NOTES_FILE"
+          else
+            extra_args=()
+            if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+              extra_args+=(--target "$GITHUB_SHA")
+            fi
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
+              --repo "$GH_REPO" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              ${extra_args[@]+"${extra_args[@]}"}
+          fi
