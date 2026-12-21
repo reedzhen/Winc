@@ -87,9 +87,9 @@ jobs:
     name: macOS (${{ matrix.arch }})
     needs: prepare
     if: github.repository != 'DEEIX-AI/Winc'
-    # Matches upstream .github/workflows/release.yml: Apple Silicon macos-26 builds native arm64
-    # and cross-compiles x86_64-apple-darwin with Xcode's universal macOS SDK.
-    runs-on: macos-26
+    # Use macos-15 (Apple Silicon) for faster runner availability while still building native arm64
+    # and cross-compiling x86_64-apple-darwin with Xcode's universal macOS SDK.
+    runs-on: macos-15
     timeout-minutes: 60
     strategy:
       fail-fast: false
