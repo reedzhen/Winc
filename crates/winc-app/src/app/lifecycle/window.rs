@@ -23,6 +23,51 @@ impl App {
         self.window.settings_only
     }
 
+    /// 当前窗口是否处于临时打开模式（`--wait` 或读取标准输入）。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn is_one_off(&self) -> bool {
+        self.one_off.waiting.is_some()
+            || self
+                .editor
+                .documents
+                .iter()
+                .any(|doc| self.reading_stdin(doc.id))
+    }
+
+    /// 记下新窗口创建并显示前要并入的目标项目窗口及插入方向（`before` 为 `true` 时插到
+    /// `parent` 左侧，否则插到右侧，见 `crate::macos::add_project_tab`），使用一次。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_tab_parent(&mut self, parent: Arc<Window>, before: bool) {
+        self.opening.tab_parent = Some((parent, before));
+    }
+
+    /// 同步 macOS 原生项目标签栏与窗口外观：多标签时让出系统标题栏并清零红绿灯留白，回到单窗口时
+    /// 恢复透明标题栏与自定义红绿灯位置。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn sync_project_tab_chrome(&mut self) {
+        let Some(window) = &self.window.handle else {
+            return;
+        };
+        let active = crate::macos::sync_project_tab_chrome(window);
+        if active == self.window.project_tab_bar {
+            return;
+        }
+        self.window.project_tab_bar = active;
+        if let Some(renderer) = &mut self.frame.renderer {
+            renderer.resize();
+        }
+        if !active {
+            self.place_traffic_lights();
+            if let Some(proxy) = &self.link.proxy {
+                let _ = proxy.send_event(UserEvent::RepositionTrafficLights);
+            }
+        }
+        self.sync_window_corners();
+        self.relayout();
+        self.clamp_scroll();
+        self.request_redraw();
+    }
+
     /// 是否为光标所在位置最上层的窗口。
     ///
     /// 只在 macOS 上查询，见 [`under_cursor`](crate::macos::under_cursor)；其他系统只把鼠标移动
@@ -459,7 +504,8 @@ impl App {
     /// 摆放。
     pub(super) fn place_traffic_lights(&self) {
         #[cfg(target_os = "macos")]
-        if let (Some(window), Some(lights)) = (&self.window.handle, &self.link.traffic_lights)
+        if !self.window.project_tab_bar
+            && let (Some(window), Some(lights)) = (&self.window.handle, &self.link.traffic_lights)
             && lights.place()
         {
             // 每次重绘都会重新计算布局。
@@ -885,6 +931,9 @@ pub struct WindowState {
     /// 关闭时窗口处于全屏：退出全屏完成后再隐藏（见 `App::hide_window`）。
     #[cfg(target_os = "macos")]
     pub(in crate::app) hide_after_fullscreen: bool,
+    /// macOS 上窗口是否正由原生项目标签栏接管标题栏（见 `crate::macos::sync_project_tab_chrome`）。
+    #[cfg(target_os = "macos")]
+    pub(in crate::app) project_tab_bar: bool,
     /// 已公开给辅助功能接口的选区（见 `App::publish_selection`）；尚未公开或已撤下时为 `None`。
     #[cfg(target_os = "macos")]
     pub(in crate::app) published: Option<crate::app::selected::Picked>,
@@ -932,6 +981,8 @@ impl Default for WindowState {
             unseen_reclaim: UnseenReclaim::Visible,
             #[cfg(target_os = "macos")]
             hide_after_fullscreen: false,
+            #[cfg(target_os = "macos")]
+            project_tab_bar: false,
             #[cfg(target_os = "macos")]
             published: None,
             #[cfg(target_os = "linux")]

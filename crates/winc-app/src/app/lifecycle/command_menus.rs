@@ -22,6 +22,7 @@ const MENUS: [(CommandMenuKind, &[Option<Action>]); 5] = {
                 None,
                 Some(OpenFile),
                 Some(OpenFolder),
+                Some(OpenFolderInNewTab),
                 Some(OpenRecent),
                 None,
                 Some(Save),

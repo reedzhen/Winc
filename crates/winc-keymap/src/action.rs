@@ -66,6 +66,8 @@ pub enum Action {
     ReloadFromDisk,
     OpenFile,
     OpenFolder,
+    /// 在新的 macOS 项目标签页中打开目录。
+    OpenFolderInNewTab,
     /// 选择 WSL 发行版中的目录并打开（仅 Windows 且已安装发行版时可用）。
     OpenWslFolder,
     /// 把一个目录加为窗口的附加目录。

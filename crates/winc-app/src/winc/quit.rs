@@ -173,8 +173,69 @@ impl Winc {
         }
     }
 
-    /// 退出时记下其他窗口开着的目录（`State::others`），下次启动时各开一个窗口；当前窗口打开了
-    /// 目录时由它自己记入 `State::last`，没有打开目录时记下其中的标签（`State::standalone`）。
+    /// 返回当前各可见主编辑窗口在 macOS 原生标签栏中的分组，每组按标签从左到右的顺序记录对应的
+    /// 目录或项目路径，仅保留含 2 个及以上路径的分组；非 macOS 平台始终为空。
+    pub(super) fn current_tab_groups(&self) -> Vec<Vec<PathBuf>> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            Vec::new()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let visible_count = self
+                .windows
+                .iter()
+                .filter(|slot| {
+                    !slot.app.is_settings_window()
+                        && !slot.app.is_one_off()
+                        && !slot.app.window.hidden
+                        && slot.app.system_window().is_some()
+                        && slot.app.session_path().is_some()
+                })
+                .count();
+            if visible_count < 2 {
+                return Vec::new();
+            }
+            let handles: Vec<(WindowKey, &winit::window::Window)> = self
+                .windows
+                .iter()
+                .filter(|slot| {
+                    !slot.app.is_settings_window()
+                        && !slot.app.is_one_off()
+                        && !slot.app.window.hidden
+                })
+                .filter_map(|slot| Some((slot.key, slot.app.system_window()?.as_ref())))
+                .collect();
+            let raw_groups = crate::macos::window_tab_groups(&handles);
+            let mut out: Vec<Vec<PathBuf>> = Vec::new();
+            let mut seen: Vec<PathBuf> = Vec::new();
+            for group in raw_groups {
+                let mut paths: Vec<PathBuf> = Vec::new();
+                for key in group {
+                    let Some(path) = self
+                        .windows
+                        .iter()
+                        .find(|slot| slot.key == key)
+                        .and_then(|slot| slot.app.session_key())
+                    else {
+                        continue;
+                    };
+                    if !seen.contains(&path) && !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+                if paths.len() >= 2 {
+                    seen.extend(paths.iter().cloned());
+                    out.push(paths);
+                }
+            }
+            out
+        }
+    }
+
+    /// 退出时记下其他窗口开着的目录（`State::others`）及 macOS 原生项目标签页分组
+    /// （`State::tab_groups`），下次启动时各开一个窗口并按组重新合并；当前窗口打开了目录时由它
+    /// 自己记入 `State::last`，没有打开目录时记下其中的标签（`State::standalone`）。
     ///
     /// 设置里关掉了「恢复上次的会话」时不记。
     pub(super) fn remember_windows(&mut self) {
@@ -191,17 +252,24 @@ impl Winc {
             .filter(|slot| reopen && !slot.app.is_settings_window() && Some(slot.key) != active)
             .filter_map(|slot| slot.app.session_key())
             .collect();
+        let tab_groups = if reopen {
+            self.current_tab_groups()
+        } else {
+            Vec::new()
+        };
         let (_, result) = State::update(&path, &State::default(), |state| {
             state.others = others;
             state.standalone = standalone;
+            state.tab_groups = tab_groups;
         });
         if let Err(e) = result {
             eprintln!("winc: 无法记下开着的窗口：{e}");
         }
     }
 
-    /// 运行期间记下开着的窗口：各窗口的目录或当前窗口变了时写入状态文件，进程被结束或关机后
-    /// 下次启动仍打开它们。当前窗口的目录记入 `State::last`，其余的记入 `State::others`。
+    /// 运行期间记下开着的窗口：各窗口的目录、当前窗口或 macOS 项目标签页分组变了时写入状态文件，
+    /// 进程被结束或关机后下次启动仍打开它们。当前窗口的目录记入 `State::last`，其余的记入
+    /// `State::others`，标签页分组记入 `State::tab_groups`。
     ///
     /// 每个事件处理完都调用，没变时不分配内存；写入在后台进行，退出时仍由
     /// [`Self::remember_windows`] 记下最终的现场。
@@ -225,12 +293,27 @@ impl Winc {
             .filter(|(front, _)| *front)
             .chain(open().filter(|(front, _)| !front));
         let recorded = self.recorded_windows.iter().map(PathBuf::as_path);
-        if ordered.clone().map(|(_, folder)| folder).eq(recorded) {
+        let folders_changed = !ordered.clone().map(|(_, folder)| folder).eq(recorded);
+        let check_tabs = folders_changed
+            || (!reopen && !self.recorded_tab_groups.is_empty())
+            || (reopen && self.tab_groups_dirty);
+        if !check_tabs {
+            return;
+        }
+        let tab_groups = if reopen {
+            self.current_tab_groups()
+        } else {
+            Vec::new()
+        };
+        self.tab_groups_dirty = false;
+        let tabs_changed = tab_groups != self.recorded_tab_groups;
+        if !folders_changed && !tabs_changed {
             return;
         }
         let head = current.app.session_path().is_some();
         let folders: Vec<PathBuf> = ordered.map(|(_, folder)| folder.to_path_buf()).collect();
         self.recorded_windows.clone_from(&folders);
+        self.recorded_tab_groups.clone_from(&tab_groups);
         for slot in &mut self.windows {
             if !slot.app.window.hidden {
                 slot.app.persist_window_frame();
@@ -252,6 +335,7 @@ impl Winc {
             state.others = (folders.into_iter())
                 .filter(|folder| Some(folder) != last)
                 .collect();
+            state.tab_groups = tab_groups;
         });
     }
 }

@@ -287,6 +287,8 @@ impl App {
                 parent_bounds: None,
                 fullscreen: false,
                 terminal: false,
+                #[cfg(target_os = "macos")]
+                tab_parent: None,
                 #[cfg(all(unix, not(target_os = "macos")))]
                 activation: None,
                 #[cfg(all(unix, not(target_os = "macos")))]
@@ -378,9 +380,15 @@ impl App {
             });
 
             let windows = proxy.clone();
-            crate::macos::add_window_menus(move || {
-                let _ = windows.send_event(UserEvent::NewWindow);
-            });
+            let merge = proxy.clone();
+            crate::macos::add_window_menus(
+                move || {
+                    let _ = windows.send_event(UserEvent::NewWindow);
+                },
+                move || {
+                    let _ = merge.send_event(UserEvent::MergeAllWindows);
+                },
+            );
 
             let reopen = proxy.clone();
             crate::macos::on_reopen(move || {

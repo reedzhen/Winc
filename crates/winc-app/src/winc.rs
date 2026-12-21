@@ -132,6 +132,22 @@ pub enum Request {
     MoveTabs(WindowKey, WindowKey, Vec<MovingTab>),
     /// 启动时为上次开着的目录新建窗口：用该目录记下的大小和位置，不相对当前窗口错开。
     RestoreWindow(PathBuf),
+    /// macOS 上在来源窗口 `.0` 所在的原生项目标签组中新建标签页打开目录 `.1`；目录已在其他窗口
+    /// 打开时切到那个窗口。
+    #[cfg(target_os = "macos")]
+    NewProjectTab(WindowKey, PathBuf),
+    /// macOS 上启动恢复时把目录 `folder` 作为原生项目标签页并入已打开 `leader` 的窗口；找不到
+    /// `leader` 对应的窗口时回退为独立的恢复窗口。`before` 为真时插在 `leader` 左侧，否则插在
+    /// 右侧。
+    #[cfg(target_os = "macos")]
+    RestoreWindowInTab {
+        /// 要恢复打开的目录或项目路径。
+        folder: PathBuf,
+        /// 目标标签组中先创建的领头窗口对应的目录或项目路径。
+        leader: PathBuf,
+        /// 是否插入到 `leader` 标签的左侧（`true` 对应 `NSWindowBelow`，`false` 对应 `NSWindowAbove`）。
+        before: bool,
+    },
     /// 把窗口 `.0` 切到前台（它开着要打开的目录）；有激活令牌 `.1` 时凭它切换（Wayland）。
     Focus(WindowKey, Option<String>),
     /// 窗口 `.0` 修改了最近列表（见 `App::change_recent`）：其他窗口做同样的修改。
@@ -475,6 +491,10 @@ pub struct Winc {
     dragged_over: Option<WindowKey>,
     /// 运行期间上一次记入状态文件的各窗口的目录，当前窗口的在最前（见 [`Winc::record_windows`]）。
     recorded_windows: Vec<PathBuf>,
+    /// 运行期间上一次记入状态文件的 macOS 项目标签页分组（见 [`Winc::record_windows`]）。
+    recorded_tab_groups: Vec<Vec<PathBuf>>,
+    /// 原生项目标签页分组是否可能已变化，供 [`Winc::record_windows`] 在高频鼠标移动事件中跳过查询。
+    tab_groups_dirty: bool,
 }
 
 impl Winc {
@@ -503,6 +523,8 @@ impl Winc {
             launches: None,
             dragged_over: None,
             recorded_windows: Vec::new(),
+            recorded_tab_groups: Vec::new(),
+            tab_groups_dirty: true,
         }
     }
 
@@ -537,31 +559,49 @@ impl Winc {
     /// 窗口（上次的当前窗口）切回前台。
     ///
     /// 第一个窗口在开始页上时（上次的当前窗口没开目录），第一个目录就开在它里面，不多留一个空
-    /// 窗口。新窗口在事件循环开始以后建。
-    pub fn restore_windows(&mut self, folders: &[PathBuf]) {
+    /// 窗口。macOS 上同时按 `tab_groups` 恢复上次合并在一起的原生项目标签组，其他平台忽略
+    /// `tab_groups`。新窗口在事件循环开始以后建。
+    pub fn restore_windows(&mut self, folders: &[PathBuf], tab_groups: &[Vec<PathBuf>]) {
         let Some(slot) = self.windows.first_mut() else {
             return;
         };
         let first = slot.key;
-        let root = slot.app.editor.root().map(Path::to_path_buf);
-        let mut folders = folders
-            .iter()
-            .filter(|f| {
-                let opens =
-                    winc_backend::fs::is_dir(f) || crate::app::workspace::project::is_project(f);
-                opens && Some(*f) != root.as_ref()
-            })
-            .peekable();
-        if root.is_none()
-            && let Some(folder) = folders.next()
-        {
-            slot.app.open_folder_now(folder);
+        let mut root = slot.app.session_key();
+        let opens =
+            |f: &Path| winc_backend::fs::is_dir(f) || crate::app::workspace::project::is_project(f);
+        let mut remaining: Vec<PathBuf> = Vec::new();
+        for folder in folders {
+            if !opens(folder) {
+                continue;
+            }
+            if root.as_deref().is_some_and(|r| same_path(r, folder)) {
+                continue;
+            }
+            if remaining.iter().any(|seen| same_path(seen, folder)) {
+                continue;
+            }
+            remaining.push(folder.clone());
         }
-        if folders.peek().is_none() {
+        if root.is_none() && !remaining.is_empty() {
+            let folder = remaining.remove(0);
+            slot.app.open_folder_now(&folder);
+            root = slot.app.session_key().or(Some(folder));
+        }
+        if remaining.is_empty() {
             return;
         }
-        for folder in folders {
-            self.shared.request(Request::RestoreWindow(folder.clone()));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = tab_groups;
+            for folder in remaining {
+                self.shared.request(Request::RestoreWindow(folder));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for request in plan_restore_requests(root.as_deref(), &remaining, tab_groups) {
+                self.shared.request(request);
+            }
         }
         self.shared.request(Request::Focus(first, None));
     }
@@ -602,6 +642,7 @@ impl Winc {
             config_rev,
             active_at: 0,
         });
+        self.tab_groups_dirty = true;
         self.refresh_shared();
     }
 
@@ -806,6 +847,7 @@ impl Winc {
     /// 关掉之前目录的现场、未保存内容的备份都已记下，语言服务器的关闭握手由各窗口共用的
     /// [`Shared::lsp`] 完成。
     fn drop_closed(&mut self) {
+        let before = self.windows.len();
         // 独立设置窗口关闭后总是直接移除，不留在隐藏槽位里。
         self.windows
             .retain(|slot| !(slot.app.is_settings_window() && slot.app.window.hidden));
@@ -815,9 +857,15 @@ impl Winc {
             .filter(|slot| !slot.app.is_settings_window())
             .all(|slot| slot.app.window.hidden)
         {
+            if self.windows.len() != before {
+                self.tab_groups_dirty = true;
+            }
             return;
         }
         self.windows.retain(|slot| !slot.app.window.hidden);
+        if self.windows.len() != before {
+            self.tab_groups_dirty = true;
+        }
     }
 
     /// 刷新共用的状态里各窗口的目录、已打开文档的路径和窗口个数。
@@ -916,6 +964,7 @@ impl Winc {
             if requests.is_empty() {
                 return;
             }
+            self.tab_groups_dirty = true;
             for request in requests {
                 match request {
                     Request::NewWindow(folder) => {
@@ -952,6 +1001,18 @@ impl Winc {
                     Request::MoveTabs(from, to, tabs) => self.move_tabs(from, to, tabs),
                     Request::RestoreWindow(folder) => {
                         self.new_window(event_loop, Some(folder), None, false);
+                    }
+                    #[cfg(target_os = "macos")]
+                    Request::NewProjectTab(source_key, folder) => {
+                        self.new_project_tab(event_loop, source_key, folder);
+                    }
+                    #[cfg(target_os = "macos")]
+                    Request::RestoreWindowInTab {
+                        folder,
+                        leader,
+                        before,
+                    } => {
+                        self.restore_window_in_tab(event_loop, folder, leader, before);
                     }
                     Request::Focus(key, token) => {
                         if let Some(app) = self.by_key(key) {
@@ -1231,6 +1292,143 @@ impl Winc {
             .map(|slot| slot.key)
     }
 
+    /// 查找已打开目录或项目 `target` 的窗口：先按根目录匹配，再按会话路径（如项目文件）和
+    /// 本机项目文件的第一个目录匹配。
+    fn window_holding(&self, target: &Path) -> Option<WindowKey> {
+        if let Some(key) = self.shared.window_with(target, None) {
+            return Some(key);
+        }
+        if let Some(slot) = self.windows.iter().find(|slot| {
+            slot.app
+                .session_path()
+                .is_some_and(|path| same_path(path, target))
+        }) {
+            return Some(slot.key);
+        }
+        if !winc_backend::is_remote(target)
+            && crate::app::workspace::project::is_project(target)
+            && let Ok(project) = crate::app::workspace::project::project_folders(target)
+        {
+            return self.shared.window_with(&project.root, None);
+        }
+        None
+    }
+
+    /// 将当前所有可见的主编辑窗口合并到同一个 macOS 原生项目标签组，同步顶栏样式并记录分组。
+    #[cfg(target_os = "macos")]
+    fn merge_all_windows(&mut self) {
+        let active = self.active_editor_key();
+        let mut handles: Vec<Arc<Window>> = Vec::new();
+        if let Some(window) = active
+            .and_then(|key| self.windows.iter().find(|slot| slot.key == key))
+            .filter(|slot| {
+                !slot.app.is_settings_window() && !slot.app.is_one_off() && !slot.app.window.hidden
+            })
+            .and_then(|slot| slot.app.system_window().cloned())
+        {
+            handles.push(window);
+        }
+        for slot in &self.windows {
+            if Some(slot.key) == active
+                || slot.app.is_settings_window()
+                || slot.app.is_one_off()
+                || slot.app.window.hidden
+            {
+                continue;
+            }
+            if let Some(window) = slot.app.system_window().cloned() {
+                handles.push(window);
+            }
+        }
+        if handles.len() < 2 {
+            return;
+        }
+        let refs: Vec<&Window> = handles.iter().map(Arc::as_ref).collect();
+        crate::macos::merge_all_project_windows(&refs);
+        for slot in &mut self.windows {
+            if !slot.app.is_settings_window() && !slot.app.is_one_off() && !slot.app.window.hidden {
+                slot.app.sync_project_tab_chrome();
+            }
+        }
+        self.tab_groups_dirty = true;
+        self.record_windows();
+    }
+
+    /// 在来源窗口 `source_key` 所在的 macOS 原生项目标签组中新建标签页打开 `folder`；
+    /// 若 `folder` 已在其他窗口打开，则直接切换到该窗口。
+    #[cfg(target_os = "macos")]
+    fn new_project_tab(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        source_key: WindowKey,
+        folder: PathBuf,
+    ) {
+        let folder = winc_editor::given_path(&folder);
+        if let Some(key) = self.window_holding(&folder) {
+            if let Some(app) = self.by_key(key) {
+                app.raise();
+            }
+            self.activate(key);
+            return;
+        }
+        let parent = self
+            .windows
+            .iter()
+            .find(|slot| {
+                slot.key == source_key
+                    && !slot.app.window.hidden
+                    && !slot.app.is_settings_window()
+                    && !slot.app.is_one_off()
+            })
+            .and_then(|slot| slot.app.system_window().cloned())
+            .map(|window| (window, false));
+        let attached = parent.is_some();
+        let cascade = !attached;
+        if let Some(key) = self.new_window_inner(event_loop, Some(folder), None, cascade, parent) {
+            if attached && let Some(app) = self.by_key(source_key) {
+                app.sync_project_tab_chrome();
+            }
+            if let Some(app) = self.by_key(key) {
+                app.raise();
+            }
+            self.activate(key);
+        }
+    }
+
+    /// 启动恢复时把 `folder` 作为 macOS 原生项目标签页并入已打开 `leader` 的窗口；
+    /// 若找不到 `leader` 对应的可见主编辑窗口，则回退为独立的恢复窗口。
+    #[cfg(target_os = "macos")]
+    fn restore_window_in_tab(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        folder: PathBuf,
+        leader: PathBuf,
+        before: bool,
+    ) {
+        let leader_key = self.window_holding(&leader);
+        let parent = leader_key
+            .and_then(|key| {
+                self.windows.iter().find(|slot| {
+                    slot.key == key
+                        && !slot.app.window.hidden
+                        && !slot.app.is_settings_window()
+                        && !slot.app.is_one_off()
+                })
+            })
+            .and_then(|slot| slot.app.system_window().cloned())
+            .map(|window| (window, before));
+        let attached = parent.is_some();
+        if self
+            .new_window_inner(event_loop, Some(folder), None, false, parent)
+            .is_some()
+            && attached
+            && let Some(leader_key) = leader_key
+            && let Some(app) = self.by_key(leader_key)
+        {
+            app.sync_project_tab_chrome();
+        }
+    }
+
     /// 新建一个窗口；带 `folder` 时在里面打开它。
     ///
     /// 目录已经开在某个窗口里时切到那个窗口；关着的窗口（macOS 上关掉了最后一个窗口）先拿来用。
@@ -1243,11 +1441,23 @@ impl Winc {
         token: Option<String>,
         cascade: bool,
     ) -> Option<WindowKey> {
+        self.new_window_inner(event_loop, folder, token, cascade, None)
+    }
+
+    /// 新建窗口的内部实现；macOS 上 `tab_parent` 不为空时，将新窗口作为原生项目标签页并入
+    /// `tab_parent` 所在的标签组（元组的第二个元素表示是否插在目标标签左侧）。
+    fn new_window_inner(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        folder: Option<PathBuf>,
+        token: Option<String>,
+        cascade: bool,
+        tab_parent: Option<(Arc<Window>, bool)>,
+    ) -> Option<WindowKey> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = &tab_parent;
         let folder = folder.map(|f| winc_editor::given_path(&f));
-        if let Some(key) = folder
-            .as_ref()
-            .and_then(|f| self.shared.window_with(f, None))
-        {
+        if let Some(key) = folder.as_ref().and_then(|f| self.window_holding(f)) {
             if let Some(app) = self.by_key(key) {
                 app.set_activation(token);
                 app.raise();
@@ -1260,16 +1470,20 @@ impl Winc {
             }
             return None;
         };
-        // 当前窗口处于全屏时，新窗口同样进入全屏。
-        let fullscreen = (self.windows.iter())
-            .find(|slot| Some(slot.key) == self.active_key())
-            .is_some_and(|slot| slot.app.is_fullscreen());
-        // 关着的窗口在开始页上，拿来用，不再建一个。
-        let hidden = self
-            .windows
-            .iter()
-            .find(|s| s.app.window.hidden)
-            .map(|s| s.key);
+        // 当前窗口处于全屏时，独立新窗口同样进入全屏；并入已有标签组时由 AppKit 继承所属空间。
+        let fullscreen = tab_parent.is_none()
+            && (self.windows.iter())
+                .find(|slot| Some(slot.key) == self.active_key())
+                .is_some_and(|slot| slot.app.is_fullscreen());
+        // 关着的窗口在开始页上，拿来用，不再建一个（并入标签组时需创建新窗口）。
+        let hidden = if tab_parent.is_some() {
+            None
+        } else {
+            self.windows
+                .iter()
+                .find(|s| s.app.window.hidden)
+                .map(|s| s.key)
+        };
         if let Some(key) = hidden {
             if let Some(app) = self.by_key(key) {
                 match &folder {
@@ -1331,6 +1545,10 @@ impl Winc {
         app.backup.root = template.backup_root;
         app.opening.cascade = cascade;
         app.opening.fullscreen = fullscreen;
+        #[cfg(target_os = "macos")]
+        if let Some((parent, before)) = tab_parent {
+            app.set_tab_parent(parent, before);
+        }
         self.add(key, app);
         self.activate(key);
         let app = self.by_key(key)?;
@@ -1358,11 +1576,18 @@ impl ApplicationHandler<Envelope> for Winc {
         for slot in &mut self.windows {
             slot.app.resumed(event_loop);
         }
+        self.tab_groups_dirty = true;
         self.sync_plugin_watch();
         self.after_event(event_loop);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, envelope: Envelope) {
+        if matches!(
+            envelope.event,
+            UserEvent::Reopen | UserEvent::OpenFolderIn(..) | UserEvent::FocusFolder(_)
+        ) {
+            self.tab_groups_dirty = true;
+        }
         match envelope.event {
             UserEvent::Launched(launch, answer) => self.launched(event_loop, *launch, answer),
             UserEvent::Opened(targets) => self.opened(event_loop, &targets),
@@ -1373,6 +1598,8 @@ impl ApplicationHandler<Envelope> for Winc {
                     app.raise();
                 }
             }
+            #[cfg(target_os = "macos")]
+            UserEvent::MergeAllWindows => self.merge_all_windows(),
             UserEvent::UpdateFound(version) => {
                 *self.shared.update.borrow_mut() = version;
                 for slot in &mut self.windows {
@@ -1470,6 +1697,16 @@ impl ApplicationHandler<Envelope> for Winc {
         let Some(key) = self.key_of(id) else {
             return;
         };
+        if !matches!(
+            event,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::CursorLeft { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::RedrawRequested
+                | WindowEvent::ModifiersChanged(_)
+        ) {
+            self.tab_groups_dirty = true;
+        }
         // 右键菜单可以在没有焦点的窗口上弹出，菜单项选中的结果交给当前窗口：按下鼠标的窗口
         // 也算当前窗口，菜单的结果才回到弹出它的那个窗口。
         if matches!(
@@ -1513,6 +1750,115 @@ impl ApplicationHandler<Envelope> for Winc {
         }
         winc_backend::remote::stop_port_forwards();
     }
+}
+
+/// 两个目录或项目路径是否指向同一位置：先按字面比较，再按规范化后的真实路径比较。
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b
+        || (!winc_backend::is_remote(a)
+            && !winc_backend::is_remote(b)
+            && winc_config::files::canonicalize(a)
+                .ok()
+                .zip(winc_config::files::canonicalize(b).ok())
+                .is_some_and(|(ra, rb)| ra == rb))
+}
+
+/// 按保存的标签组 `tab_groups` 规划 macOS 启动时的窗口恢复请求顺序。
+///
+/// 仅保留落在有效可打开集合（`first_root` 与 `remaining`）中的路径，丢弃去重后少于 2 项的
+/// 分组。含 `first_root` 的分组以第一个窗口作为领头窗口，其余分组先创建组内第一个窗口再把
+/// 其余成员并入该标签组，未归入任何有效分组的目录按独立窗口恢复。
+#[cfg(target_os = "macos")]
+fn plan_restore_requests(
+    first_root: Option<&Path>,
+    remaining: &[PathBuf],
+    tab_groups: &[Vec<PathBuf>],
+) -> Vec<Request> {
+    let mut valid: Vec<(&Path, bool)> =
+        Vec::with_capacity(remaining.len() + usize::from(first_root.is_some()));
+    if let Some(root) = first_root {
+        valid.push((root, true));
+    }
+    for folder in remaining {
+        valid.push((folder.as_path(), false));
+    }
+
+    let mut claimed = vec![false; valid.len()];
+    let mut surviving: Vec<Vec<usize>> = Vec::new();
+    for group in tab_groups {
+        let mut members: Vec<usize> = Vec::new();
+        for entry in group {
+            let Some(idx) = valid
+                .iter()
+                .zip(&claimed)
+                .position(|(&(path, _), &used)| !used && same_path(path, entry))
+            else {
+                continue;
+            };
+            if !members.contains(&idx) {
+                members.push(idx);
+            }
+        }
+        if members.len() >= 2 {
+            for &idx in &members {
+                claimed[idx] = true;
+            }
+            surviving.push(members);
+        }
+    }
+
+    let mut requests: Vec<Request> = Vec::new();
+
+    if let Some(root) = first_root
+        && let Some(group) = surviving
+            .iter()
+            .find(|group| group.iter().any(|&idx| valid[idx].1))
+        && let Some(pos) = group.iter().position(|&idx| valid[idx].1)
+    {
+        // `NSWindowBelow`（`before = true`）插在 `first` 紧左侧：正序插入 `0..pos` 保持左侧顺序。
+        for &idx in &group[..pos] {
+            requests.push(Request::RestoreWindowInTab {
+                folder: valid[idx].0.to_path_buf(),
+                leader: root.to_path_buf(),
+                before: true,
+            });
+        }
+        // `NSWindowAbove`（`before = false`）插在 `first` 紧右侧：逆序插入 `pos+1..` 保持右侧顺序。
+        for &idx in group[pos + 1..].iter().rev() {
+            requests.push(Request::RestoreWindowInTab {
+                folder: valid[idx].0.to_path_buf(),
+                leader: root.to_path_buf(),
+                before: false,
+            });
+        }
+    }
+
+    for group in &surviving {
+        if group.iter().any(|&idx| valid[idx].1) {
+            continue;
+        }
+        let Some((&first_idx, rest)) = group.split_first() else {
+            continue;
+        };
+        let leader = valid[first_idx].0.to_path_buf();
+        requests.push(Request::RestoreWindow(leader.clone()));
+        // 逆序在 `leader` 紧右侧插入 `rest`，最终标签顺序与保存的 `[G0, G1..]` 一致。
+        for &idx in rest.iter().rev() {
+            requests.push(Request::RestoreWindowInTab {
+                folder: valid[idx].0.to_path_buf(),
+                leader: leader.clone(),
+                before: false,
+            });
+        }
+    }
+
+    for (idx, &(path, is_first)) in valid.iter().enumerate() {
+        if !is_first && !claimed[idx] {
+            requests.push(Request::RestoreWindow(path.to_path_buf()));
+        }
+    }
+
+    requests
 }
 
 #[cfg(test)]

@@ -123,6 +123,9 @@ pub struct State {
     ///
     /// 只在退出时写入。
     pub others: Vec<PathBuf>,
+    /// macOS 原生项目标签页分组：每组按从左到右的顺序记录合并在同一个标签栏里的目录或项目，
+    /// 下次启动时按组重新合并；只记录含 2 个及以上窗口的分组。
+    pub tab_groups: Vec<Vec<PathBuf>>,
     /// 提交视图的改动列表是否按目录排成树显示。
     ///
     /// `false`（默认）时平铺，每个文件一行。所有窗口和仓库共用，下次启动沿用。
@@ -676,6 +679,7 @@ impl State {
                 state.others.push(path);
             }
         }
+        state.tab_groups = read_tab_groups(root.get("tabGroups"));
         for path in paths(root.get("signOffRepos")) {
             if !state.sign_off_repos.contains(&path) {
                 state.sign_off_repos.push(path);
@@ -753,10 +757,10 @@ impl State {
 
     /// 序列化为 `state.json` 的内容，末尾带一个换行符。
     ///
-    /// `last` 没有值，`previewMode` 为空，`recentFiles`、`otherWindows`、`signOffRepos`、
-    /// `toolChoices`、`approvedCommands`、`trustedRepos`、`vimMarks`、`vimCommands`、`vimSearches`
-    /// 为空，`commitTree`、`commitAllRepositories`、`pdfThumbnailsHidden`、
-    /// `stayOutsideApplications` 为假时省略对应的键。
+    /// `last` 没有值，`previewMode` 为空，`recentFiles`、`otherWindows`、`tabGroups`、
+    /// `signOffRepos`、`toolChoices`、`approvedCommands`、`trustedRepos`、`vimMarks`、
+    /// `vimCommands`、`vimSearches` 为空，`commitTree`、`commitAllRepositories`、
+    /// `pdfThumbnailsHidden`、`stayOutsideApplications` 为假时省略对应的键。
     pub fn to_json(&self) -> String {
         let path = |p: &PathBuf| Json::String(p.to_string_lossy().into_owned());
         let mut fields = vec![(
@@ -801,6 +805,17 @@ impl State {
                 "otherWindows",
                 Json::Array(self.others.iter().map(path).collect()),
             ));
+        }
+        if !self.tab_groups.is_empty() {
+            let tab_groups: Vec<Json> = self
+                .tab_groups
+                .iter()
+                .filter(|group| group.len() >= 2)
+                .map(|group| Json::Array(group.iter().map(path).collect()))
+                .collect();
+            if !tab_groups.is_empty() {
+                fields.push(("tabGroups", Json::Array(tab_groups)));
+            }
         }
 
         if self.commit_tree {
@@ -1332,6 +1347,48 @@ fn window_json(frame: &WindowFrame) -> Json {
         window.push(("y", Json::Number(y)));
     }
     Json::object(window)
+}
+
+/// 读取 `tabGroups`：每个分组为一个非空路径字符串数组。
+///
+/// 组内与跨组均去重（同一路径最多属于一个分组），丢弃元素少于 2 个的分组以及非法项；
+/// 分组数量不超过 [`MAX_SESSIONS`]，全部路径总数不超过 `MAX_SESSIONS + 1`（对应 `last` 加最多
+/// `MAX_SESSIONS` 个 `otherWindows`）。
+fn read_tab_groups(json: Option<&Json>) -> Vec<Vec<PathBuf>> {
+    const MAX_TAB_GROUP_ENTRIES: usize = MAX_SESSIONS + 1;
+
+    let Some(groups) = json.and_then(Json::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Vec<PathBuf>> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for item in groups {
+        if out.len() >= MAX_SESSIONS || MAX_TAB_GROUP_ENTRIES.saturating_sub(seen.len()) < 2 {
+            break;
+        }
+        let Some(entries) = item.as_array() else {
+            continue;
+        };
+        let remaining = MAX_TAB_GROUP_ENTRIES.saturating_sub(seen.len());
+        let mut group: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            if group.len() >= remaining {
+                break;
+            }
+            let Some(path) = entry.as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let path = PathBuf::from(path);
+            if !seen.contains(&path) && !group.contains(&path) {
+                group.push(path);
+            }
+        }
+        if group.len() >= 2 {
+            seen.extend(group.iter().cloned());
+            out.push(group);
+        }
+    }
+    out
 }
 
 /// 读取 `favoriteBranches`：每个仓库根目录对应一个字符串数组（`"local:<name>"` 或 `"remote:<name>"`）。

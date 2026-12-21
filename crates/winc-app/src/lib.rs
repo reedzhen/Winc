@@ -322,11 +322,11 @@ pub fn run() {
         app::restore_at_launch(&mut editor, standalone.or(session), backup_root.as_deref())
     };
     let silent = bench.silent();
-    // 上次退出时其他窗口开着的目录：没有命令行目标时与恢复上次的现场一样全部打开，各占一个窗口。
-    let others = if args.targets.is_empty() && !args.one_off() {
-        state.others.clone()
+    // 上次退出时其他窗口开着的目录与标签分组：没有命令行目标时与恢复上次的现场一样全部打开。
+    let (others, tab_groups) = if args.targets.is_empty() && !args.one_off() {
+        (state.others.clone(), state.tab_groups.clone())
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     let mut builder = EventLoop::<Envelope>::with_user_event();
@@ -500,7 +500,7 @@ pub fn run() {
     }
 
     winc.add(key, app);
-    winc.restore_windows(&others);
+    winc.restore_windows(&others, &tab_groups);
     // 指定了 `--new-instance` 的进程不接收之后启动的 winc 交来的目录和文件，这些仍交给原来
     // 运行着的 winc。
     winc.listen_for_launches(!args.new_instance, app_lock);

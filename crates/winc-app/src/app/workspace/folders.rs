@@ -55,6 +55,11 @@ impl App {
         }
     }
 
+    /// 选择要在新的 macOS 项目标签页中打开的目录。
+    pub(in crate::app) fn choose_folder_to_open_in_new_tab(&mut self) {
+        self.pick(Pick::OpenFolderInNewTab);
+    }
+
     /// 打开着的目录在远端时，返回其主机和上级目录（远端的路径）。
     fn remote_root_parent(&self) -> Option<(winc_backend::Target, String)> {
         let at = winc_backend::locate(self.editor.root()?)?;

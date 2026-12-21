@@ -173,6 +173,10 @@ pub(crate) struct Opening {
     pub(crate) fullscreen: bool,
     /// 窗口创建后首次空闲时是否打开启动终端，使用一次，见 `App::show_startup_view`。
     pub(crate) terminal: bool,
+    /// macOS 上新窗口创建并显示前要并入的目标项目窗口及插入方向（`true` 插到目标窗口左侧，
+    /// `false` 插到右侧，见 `crate::macos::add_project_tab`），使用一次。
+    #[cfg(target_os = "macos")]
+    pub(crate) tab_parent: Option<(Arc<Window>, bool)>,
     /// 待使用的激活令牌（见 [`App::set_activation`]）。
     #[cfg(all(unix, not(target_os = "macos")))]
     activation: Option<winit::window::ActivationToken>,

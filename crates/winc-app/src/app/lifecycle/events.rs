@@ -87,9 +87,15 @@ impl ApplicationHandler<UserEvent> for App {
             .with_theme(theme)
             .with_visible(false);
         if let Some((frame, position)) = frame {
-            // Windows 上窗口在遮蔽之后最大化（见下文 `show_cloaked`）。
-            attributes = attributes.with_maximized(frame.maximized && cfg!(not(windows)));
-            if let Some(at) = position {
+            // Windows 上窗口在遮蔽之后最大化（见下文 `show_cloaked`）；macOS 上即将并入项目
+            // 标签组的窗口沿用父标签组尺寸，不单独最大化。
+            #[cfg(target_os = "macos")]
+            let join_tab = self.opening.tab_parent.is_some();
+            #[cfg(not(target_os = "macos"))]
+            let join_tab = false;
+            let maximized = frame.maximized && cfg!(not(windows)) && !join_tab;
+            attributes = attributes.with_maximized(maximized);
+            if let Some(at) = position.filter(|_| !join_tab) {
                 attributes = attributes.with_position(window_position(at, frame.scale));
             }
         }
@@ -155,6 +161,15 @@ impl ApplicationHandler<UserEvent> for App {
 
         #[cfg(target_os = "macos")]
         {
+            let allow_tabs =
+                !self.is_settings_window() && !self.is_one_off() && !self.frame.bench.silent();
+            crate::macos::configure_window_tabbing(&window, allow_tabs);
+            if allow_tabs && self.opening.tab_parent.is_some() {
+                crate::macos::prepare_window_for_tab_bar(&window);
+                self.window.project_tab_bar = true;
+            } else if !allow_tabs {
+                self.opening.tab_parent = None;
+            }
             crate::macos::keep_title_bar_drags(&window);
             self.ime.context = crate::macos::hook_text_input(&window, self.link.proxy.clone());
             crate::macos::expose_selection(&window);
@@ -329,6 +344,14 @@ impl ApplicationHandler<UserEvent> for App {
         self.sync_window_input();
 
         #[cfg(target_os = "macos")]
+        let attached_to_tab = if let Some((parent, before)) = self.opening.tab_parent.take() {
+            crate::macos::add_project_tab(&parent, &window, before);
+            true
+        } else {
+            false
+        };
+
+        #[cfg(target_os = "macos")]
         if self.frame.bench.silent() {
             // 测量时窗口显示但不抢占焦点（窗口已设为透明）。
             crate::macos::show_without_focus(&window);
@@ -337,6 +360,12 @@ impl ApplicationHandler<UserEvent> for App {
         }
         #[cfg(not(target_os = "macos"))]
         window.set_visible(true);
+        #[cfg(target_os = "macos")]
+        if attached_to_tab {
+            // 并入已有项目标签组时沿用父窗口的窗口/全屏空间，不再额外切全屏。
+            self.opening.fullscreen = false;
+            self.sync_project_tab_chrome();
+        }
         if std::mem::take(&mut self.opening.fullscreen) {
             self.enter_fullscreen();
         }
@@ -427,6 +456,8 @@ impl App {
                 if restoring && self.ensure_restored_size() {
                     return;
                 }
+                #[cfg(target_os = "macos")]
+                self.sync_project_tab_chrome();
                 let prev_w = self.layout.window.w;
                 let rescaled = self.frame.renderer.as_mut().is_some_and(|renderer| {
                     let before = renderer.scale();
@@ -480,6 +511,10 @@ impl App {
                     .as_ref()
                     .map_or(focused, |w| w.has_focus());
                 self.focus_changed(focused);
+                #[cfg(target_os = "macos")]
+                if focused {
+                    self.sync_project_tab_chrome();
+                }
             }
             // 窗口被完全遮挡、最小化或移到其他桌面时同样视为后台，恢复时按焦点状态处理。
             // 完全不可见时不绘制，并将呈现缓冲标记为可清除（打开多个窗口时只有可见窗口占用缓冲）；
@@ -887,6 +922,8 @@ impl App {
             | UserEvent::ThemesLoaded(..)
             | UserEvent::PluginsLoaded(..)
             | UserEvent::RefreshPlugins => {}
+            #[cfg(target_os = "macos")]
+            UserEvent::MergeAllWindows => {}
             UserEvent::PluginRootEntries(entries) => self.receive_plugin_root(*entries),
             UserEvent::PluginLargeSelection(selection) => {
                 self.receive_large_plugin_selection(selection)
@@ -919,6 +956,8 @@ impl App {
             UserEvent::OpenFolderIn(path, new_window, never_ask) => {
                 self.open_folder_in(&path, new_window, never_ask);
             }
+            #[cfg(target_os = "macos")]
+            UserEvent::OpenFolderInNewTab(path) => self.open_folder_in_new_tab(&path),
             UserEvent::AttachFolder(path) => self.add_folder(&path),
             UserEvent::OpenFolderWithUntitled(path) => self.open_first_folder(&path),
             UserEvent::Pasted(done, failure, copying) => {
@@ -955,6 +994,8 @@ impl App {
             UserEvent::TrafficLightsMoved => {
                 // 退出全屏时，最后一次大小改变发生在系统结束全屏状态之前，过渡结束时须再次读取。
                 self.sync_fullscreen();
+                #[cfg(target_os = "macos")]
+                self.sync_project_tab_chrome();
                 self.sync_window_corners();
                 #[cfg(target_os = "macos")]
                 self.finish_hiding();
