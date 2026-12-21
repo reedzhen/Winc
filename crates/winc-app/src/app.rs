@@ -314,6 +314,9 @@ pub enum UserEvent {
     Move(Vec<PathBuf>, PathBuf, bool),
     /// 「要在哪里打开」提示框中做了选择：目录、是否在新窗口打开、是否勾选了「不再询问」。
     OpenFolderIn(PathBuf, bool, bool),
+    /// 「要在哪里打开」提示框中选择了「新项目标签」：在新的 macOS 原生项目标签页中打开该目录。
+    #[cfg(target_os = "macos")]
+    OpenFolderInNewTab(PathBuf),
     /// 「要在哪里打开」提示框中选择了「添加到此项目」：该目录加入当前项目。
     AttachFolder(PathBuf),
     /// 「是否移入未命名文档」提示框中选择了「移入」：在此窗口打开目录，未命名文档随之移入。
@@ -361,6 +364,9 @@ pub enum UserEvent {
     /// 程序坞菜单中选择了「新建窗口」。
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     NewWindow,
+    /// macOS「窗口」菜单中选择了「合并所有窗口」。
+    #[cfg(target_os = "macos")]
+    MergeAllWindows,
     /// 提示框中选择切换到已打开参数所指目录的另一个窗口。
     FocusFolder(PathBuf),
     /// 保存磁盘上已被修改的文档时，提示框上选择了是否覆盖。

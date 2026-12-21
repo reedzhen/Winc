@@ -130,6 +130,7 @@ impl App {
             ReloadFromDisk => self.reload_from_disk(),
             OpenFile => self.pick(Pick::Open),
             OpenFolder => self.choose_folder_to_open(),
+            OpenFolderInNewTab => self.choose_folder_to_open_in_new_tab(),
             OpenWslFolder => self.open_wsl_folder(),
             AddFolder => self.ask_add_folder(),
             SaveProjectAs => self.ask_save_project(),
@@ -902,6 +903,7 @@ impl App {
                     .is_some_and(|i| i < self.editor.tab_count());
             }
             Action::ToggleAlwaysOnTop => return self.can_toggle_always_on_top(),
+            Action::OpenFolderInNewTab if !cfg!(target_os = "macos") => return false,
             Action::OpenWslFolder if crate::system::wsl_distributions().is_empty() => {
                 return false;
             }

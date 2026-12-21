@@ -93,11 +93,11 @@ impl App {
         }
     }
 
-    /// 询问在新窗口还是此窗口打开目录 `target`，或者把它加入当前项目。
+    /// 询问在新窗口、新项目标签（macOS）还是此窗口打开目录 `target`，或者把它加入当前项目。
     ///
-    /// 按钮从右向左为「此窗口」（↩）、「新窗口」、「添加到此项目」、「取消」（Esc），上方是
-    /// 「不再询问」勾选框；「添加到此项目」仅在 `target` 可加入当前项目时出现，选择它不记录
-    /// 「不再询问」。
+    /// macOS 上按钮依次为「此窗口」（↩）、「新项目标签」、「新窗口」、「添加到此项目」、「取消」（Esc），
+    /// 其他平台不含「新项目标签」，上方是「不再询问」勾选框；「添加到此项目」仅在 `target` 可加入
+    /// 当前项目时出现，选择它与「新项目标签」都不改写「不再询问」的布尔配置。
     /// 没有窗口（测试中）时直接在此窗口打开。
     fn ask_open_folder(&mut self, target: PathBuf) {
         if self.window.handle.is_some() {
@@ -113,30 +113,93 @@ impl App {
             );
             let attach =
                 (self.editor.workspace.as_ref()).is_some_and(|ws| ws.can_add_folder(&target));
-            let mut buttons = vec![
-                AlertButton::new(t!("workspace-open-folder-this-window")),
-                AlertButton::new(t!("workspace-open-folder-new-window")),
-            ];
-            if attach {
-                buttons.push(AlertButton::new(t!("workspace-open-folder-attach")));
+            #[cfg(target_os = "macos")]
+            {
+                let mut buttons = vec![
+                    AlertButton::new(t!("workspace-open-folder-this-window")),
+                    AlertButton::new(t!("workspace-open-folder-new-tab")),
+                    AlertButton::new(t!("workspace-open-folder-new-window")),
+                ];
+                if attach {
+                    buttons.push(AlertButton::new(t!("workspace-open-folder-attach")));
+                }
+                buttons.push(AlertButton::cancel(t!("common-cancel")));
+                let asked = Some((t!("workspace-tree-dont-ask"), false));
+                self.show_alert(
+                    &message,
+                    &detail,
+                    buttons,
+                    asked,
+                    move |index, never| match index {
+                        0 => Some(UserEvent::OpenFolderIn(target.clone(), false, never)),
+                        1 => Some(UserEvent::OpenFolderInNewTab(target.clone())),
+                        2 => Some(UserEvent::OpenFolderIn(target.clone(), true, never)),
+                        3 if attach => Some(UserEvent::AttachFolder(target.clone())),
+                        _ => None,
+                    },
+                );
+                return;
             }
-            buttons.push(AlertButton::cancel(t!("common-cancel")));
-            let asked = Some((t!("workspace-tree-dont-ask"), false));
-            self.show_alert(
-                &message,
-                &detail,
-                buttons,
-                asked,
-                move |index, never| match index {
-                    0 | 1 => Some(UserEvent::OpenFolderIn(target.clone(), index == 1, never)),
-                    2 if attach => Some(UserEvent::AttachFolder(target.clone())),
-                    _ => None,
-                },
-            );
-            return;
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut buttons = vec![
+                    AlertButton::new(t!("workspace-open-folder-this-window")),
+                    AlertButton::new(t!("workspace-open-folder-new-window")),
+                ];
+                if attach {
+                    buttons.push(AlertButton::new(t!("workspace-open-folder-attach")));
+                }
+                buttons.push(AlertButton::cancel(t!("common-cancel")));
+                let asked = Some((t!("workspace-tree-dont-ask"), false));
+                self.show_alert(
+                    &message,
+                    &detail,
+                    buttons,
+                    asked,
+                    move |index, never| match index {
+                        0 | 1 => Some(UserEvent::OpenFolderIn(target.clone(), index == 1, never)),
+                        2 if attach => Some(UserEvent::AttachFolder(target.clone())),
+                        _ => None,
+                    },
+                );
+                return;
+            }
         }
 
         self.switch_folder(&target);
+    }
+
+    /// 在新的 macOS 项目标签页中打开目录或项目 `path`；非 macOS 平台或无法附加标签页时回退为
+    /// 新窗口。
+    ///
+    /// 若目标目录已在当前窗口或其他窗口中打开，则直接聚焦到对应窗口，不重复打开。
+    pub(in crate::app) fn open_folder_in_new_tab(&mut self, path: &Path) {
+        let Some((root, project)) = self.folder_target(path) else {
+            return;
+        };
+        if self
+            .editor
+            .root()
+            .is_some_and(|open| winc_editor::same_folder(open, &root))
+        {
+            if let Some(project) = &project {
+                self.apply_project(project);
+            }
+            self.show_files();
+            return;
+        }
+        if self.focus_window_with(&root) {
+            return;
+        }
+        let target = project.map_or(root, |project| project.file);
+        #[cfg(target_os = "macos")]
+        if let Some(key) = self.link.key {
+            self.link
+                .shared
+                .request(crate::winc::Request::NewProjectTab(key, target));
+            return;
+        }
+        self.new_window(Some(target));
     }
 
     /// 处理「要在哪里打开」提示框上的选择：`new_window` 为真时在新窗口打开 `path`，否则在此

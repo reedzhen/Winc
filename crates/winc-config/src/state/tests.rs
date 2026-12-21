@@ -384,3 +384,87 @@ fn registry_rename_preserves_origin_but_transfer_does_not() {
     a.registry.as_mut().unwrap().identity = Some((10, 21));
     assert!(!a.same_origin(&old));
 }
+
+#[test]
+fn tab_groups_round_trip_preserves_order_and_omits_empty() {
+    let empty = State::default();
+    assert!(!empty.to_json().contains("tabGroups"));
+
+    let singleton_only = State {
+        tab_groups: vec![vec![PathBuf::from("/work/only")]],
+        ..Default::default()
+    };
+    assert!(!singleton_only.to_json().contains("tabGroups"));
+
+    let state = State {
+        tab_groups: vec![
+            vec![
+                PathBuf::from("/work/charlie"),
+                PathBuf::from("/work/alpha"),
+                PathBuf::from("/work/beta"),
+            ],
+            vec![PathBuf::from("/work/echo"), PathBuf::from("/work/delta")],
+        ],
+        ..Default::default()
+    };
+    let json = state.to_json();
+    assert!(json.contains("\"tabGroups\""));
+    let parsed = State::parse(&json);
+    assert_eq!(parsed.tab_groups, state.tab_groups);
+}
+
+#[test]
+fn tab_groups_missing_or_malformed_is_backward_compatible() {
+    let legacy = r#"{"last": "/work/a", "otherWindows": ["/work/b"]}"#;
+    let parsed = State::parse(legacy);
+    assert_eq!(parsed.last.as_deref(), Some(Path::new("/work/a")));
+    assert_eq!(parsed.others, [PathBuf::from("/work/b")]);
+    assert!(parsed.tab_groups.is_empty());
+
+    for bad in ["null", "123", "\"invalid\"", "{}"] {
+        let text =
+            format!(r#"{{"last": "/work/a", "otherWindows": ["/work/b"], "tabGroups": {bad}}}"#);
+        let state = State::parse(&text);
+        assert_eq!(state.last.as_deref(), Some(Path::new("/work/a")), "{bad}");
+        assert_eq!(state.others, [PathBuf::from("/work/b")], "{bad}");
+        assert!(state.tab_groups.is_empty(), "{bad}");
+    }
+}
+
+#[test]
+fn tab_groups_drops_invalid_duplicates_singletons_and_caps_entries() {
+    let dirty = r#"{
+        "tabGroups": [
+            "not-an-array",
+            42,
+            null,
+            ["/work/solo"],
+            ["/work/solo", "/work/pair"],
+            ["/work/dup", "/work/dup"],
+            ["/work/a", "", 9, null, "/work/b", "/work/a"],
+            ["/work/a", "/work/orphan"],
+            ["/work/b", "/work/c", "/work/d"]
+        ]
+    }"#;
+    let parsed = State::parse(dirty);
+    assert_eq!(
+        parsed.tab_groups,
+        vec![
+            vec![PathBuf::from("/work/solo"), PathBuf::from("/work/pair")],
+            vec![PathBuf::from("/work/a"), PathBuf::from("/work/b")],
+            vec![PathBuf::from("/work/c"), PathBuf::from("/work/d")],
+        ]
+    );
+
+    // 超过上限时按出现顺序截断，且不保留不足 2 项的残余分组。
+    let mut raw_groups = Vec::new();
+    for i in 0..(MAX_SESSIONS + 5) {
+        raw_groups.push(format!(r#"["/work/g{i}_0", "/work/g{i}_1"]"#));
+    }
+    let huge = format!(r#"{{"tabGroups": [{}]}}"#, raw_groups.join(","));
+    let capped = State::parse(&huge);
+    let total: usize = capped.tab_groups.iter().map(Vec::len).sum();
+    assert!(capped.tab_groups.len() <= MAX_SESSIONS);
+    assert!(total <= MAX_SESSIONS + 1);
+    assert!(capped.tab_groups.iter().all(|group| group.len() >= 2));
+}

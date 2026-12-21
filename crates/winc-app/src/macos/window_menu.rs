@@ -4,6 +4,8 @@
 //! 「窗口」菜单交给 `NSApplication` 的 `windowsMenu` 以后，窗口列表由 `AppKit` 自己维护；程序坞
 //! 菜单由应用委托的 `applicationDockMenu:` 返回，`AppKit` 在它上面加上窗口列表。
 
+use objc2::runtime::Bool;
+
 use super::app_menu::{DELEGATE, add_method};
 use super::*;
 
@@ -13,10 +15,12 @@ const MOD_CONTROL: usize = 1 << 18;
 /// `NSEventModifierFlagCommand`：`NSEventModifierFlags` 中的 ⌘。
 const MOD_COMMAND: usize = 1 << 20;
 
-/// 程序坞菜单里「新建窗口」被选中时调用的回调；只在主线程上设置和调用。
-type NewWindowHandler = Box<dyn Fn() + Send + Sync>;
+/// 「窗口」菜单和程序坞菜单动作触发时调用的回调；只在主线程上设置和调用。
+type WindowMenuHandler = Box<dyn Fn() + Send + Sync>;
 
-static NEW_WINDOW_HANDLER: OnceLock<NewWindowHandler> = OnceLock::new();
+static NEW_WINDOW_HANDLER: OnceLock<WindowMenuHandler> = OnceLock::new();
+
+static MERGE_ALL_HANDLER: OnceLock<WindowMenuHandler> = OnceLock::new();
 
 /// 程序坞菜单；建一次，一直留着（`applicationDockMenu:` 每次弹出都来要）。
 struct DockMenu(Retained<AnyObject>);
@@ -34,19 +38,38 @@ static DOCK_MENU: OnceLock<DockMenu> = OnceLock::new();
 /// 程序坞菜单里「新建窗口」的动作名，添加在 `winit` 的应用委托上。
 const NEW_WINDOW_ACTION: &CStr = c"wincNewWindow:";
 
-/// 在菜单栏上加「窗口」菜单（进入全屏幕 ⌃⌘F、最小化 ⌘M、缩放、全部前置，下面是 `AppKit` 列出
-/// 的各窗口和窗口平铺项），并在程序坞菜单里加「新建窗口」，选中时调用 `new_window`。
+/// 「窗口」菜单里「合并所有窗口」的动作名，添加在 `winit` 的应用委托上。
+const MERGE_ALL_ACTION: &CStr = c"wincMergeAllWindows:";
+
+/// 在菜单栏上加「窗口」菜单（进入全屏幕 ⌃⌘F、最小化 ⌘M、缩放、原生标签页项与全部前置，下面是
+/// `AppKit` 列出的各窗口和窗口平铺项），并在程序坞菜单里加「新建窗口」：选中「新建窗口」时调用
+/// `open`，选中「合并所有窗口」时调用 `merge_all`。
 ///
 /// 必须在事件循环开始之后（`winit` 已建好菜单和应用委托）调用；只有第一次调用生效。
-pub fn add_window_menus(open: impl Fn() + Send + Sync + 'static) {
+pub fn add_window_menus(
+    open: impl Fn() + Send + Sync + 'static,
+    merge_all: impl Fn() + Send + Sync + 'static,
+) {
     if NEW_WINDOW_HANDLER.set(Box::new(open)).is_err() {
         return;
     }
+    let _ = MERGE_ALL_HANDLER.set(Box::new(merge_all));
 
     /// 实现 `- (void)wincNewWindow:(id)sender`：程序坞菜单中「新建窗口」的动作。
     extern "C-unwind" fn new_window(_this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
         if let Some(open) = NEW_WINDOW_HANDLER.get() {
             open();
+        }
+    }
+
+    /// 实现 `- (void)wincMergeAllWindows:(id)sender`：「窗口」菜单中「合并所有窗口」的动作。
+    extern "C-unwind" fn merge_all_windows(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _sender: *mut AnyObject,
+    ) {
+        if let Some(merge_all) = MERGE_ALL_HANDLER.get() {
+            merge_all();
         }
     }
 
@@ -65,6 +88,7 @@ pub fn add_window_menus(open: impl Fn() + Send + Sync + 'static) {
         return;
     };
     add_method(delegate, NEW_WINDOW_ACTION, new_window);
+    add_method(delegate, MERGE_ALL_ACTION, merge_all_windows);
     type DockMenuImp = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject;
     // SAFETY: `DockMenuImp` 的签名与类型编码 `@@:@` 一致：返回对象（@），参数依次为 self（@）、
     // _cmd（:）、NSApplication（@）。两者同为 `extern "C-unwind"` 函数指针，大小相同。返回的菜单
@@ -74,11 +98,14 @@ pub fn add_window_menus(open: impl Fn() + Send + Sync + 'static) {
         add_raw_method(delegate, sel!(applicationDockMenu:), imp, c"@@:@");
     }
 
-    // SAFETY: 本块用到的 `NSApplication`、`NSMenu`、`NSMenuItem`、`NSString` 都是公开 API；
-    // 调用方保证在主线程调用。每个返回的指针先判空再使用；字符串都是以 NUL 结尾的 UTF-8 C
-    // 字符串。`alloc` 出来的菜单和菜单项（引用计数 +1）加进上一级以后由上一级持有，随后
+    // SAFETY: 本块用到的 `NSApplication`、`NSWindow`、`NSMenu`、`NSMenuItem`、`NSString` 都是
+    // 公开 API；调用方保证在主线程调用。每个返回的指针先判空再使用；字符串都是以 NUL 结尾的
+    // UTF-8 C 字符串。`alloc` 出来的菜单和菜单项（引用计数 +1）加进上一级以后由上一级持有，随后
     // `release` 抵消 `alloc` 的那一次；程序坞菜单交给 `Retained` 持有。
     unsafe {
+        // 禁止 `AppKit` 自动向「窗口」菜单注入重复的「合并所有窗口」与未同步顶栏的标签栏项，
+        // 仅保留本应用显式接管的标签页菜单与程序化合并流程。
+        let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::NO];
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         let Some(app) = app.as_ref() else {
             return;
@@ -138,7 +165,41 @@ pub fn add_window_menus(open: impl Fn() + Send + Sync + 'static) {
                 "",
             );
             let separator: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
-            let () = msg_send![menu, addItem: separator];
+            if let Some(separator) = separator.as_ref() {
+                let () = msg_send![menu, addItem: separator];
+            }
+            add_item(
+                menu,
+                winc_i18n::t!("menu-window-show-previous-tab"),
+                sel!(selectPreviousTab:),
+                "",
+            );
+            add_item(
+                menu,
+                winc_i18n::t!("menu-window-show-next-tab"),
+                sel!(selectNextTab:),
+                "",
+            );
+            add_item(
+                menu,
+                winc_i18n::t!("menu-window-move-tab-to-new-window"),
+                sel!(moveTabToNewWindow:),
+                "",
+            );
+            let merge = add_item(
+                menu,
+                winc_i18n::t!("menu-window-merge-all-windows"),
+                Sel::register(MERGE_ALL_ACTION),
+                "",
+            );
+            if let Some(merge) = merge.as_ref() {
+                let target: *mut AnyObject = msg_send![app, delegate];
+                let () = msg_send![merge, setTarget: target];
+            }
+            let separator: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
+            if let Some(separator) = separator.as_ref() {
+                let () = msg_send![menu, addItem: separator];
+            }
             add_item(
                 menu,
                 winc_i18n::t!("menu-window-bring-all-to-front"),
@@ -220,6 +281,16 @@ pub fn relocalize_window_menus() {
                 let title = match action.and_then(|s| s.name().to_str().ok()) {
                     Some("performMiniaturize:") => Some(winc_i18n::t!("menu-window-minimize")),
                     Some("performZoom:") => Some(winc_i18n::t!("menu-window-zoom")),
+                    Some("selectPreviousTab:") => {
+                        Some(winc_i18n::t!("menu-window-show-previous-tab"))
+                    }
+                    Some("selectNextTab:") => Some(winc_i18n::t!("menu-window-show-next-tab")),
+                    Some("moveTabToNewWindow:") => {
+                        Some(winc_i18n::t!("menu-window-move-tab-to-new-window"))
+                    }
+                    Some("wincMergeAllWindows:") => {
+                        Some(winc_i18n::t!("menu-window-merge-all-windows"))
+                    }
                     Some("arrangeInFront:") => {
                         Some(winc_i18n::t!("menu-window-bring-all-to-front"))
                     }

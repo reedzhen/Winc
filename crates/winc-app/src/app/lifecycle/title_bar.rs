@@ -147,11 +147,15 @@ impl App {
 
     /// 本窗口红绿灯右端距窗口左边缘的距离（逻辑像素）。
     ///
-    /// 红绿灯尚未摆放时（窗口创建之前、测试中）取默认值 [`TRAFFIC_LIGHTS_END`]，窗口全屏时为
-    /// 0。
+    /// 红绿灯尚未摆放时（窗口创建之前、测试中）取默认值 [`TRAFFIC_LIGHTS_END`]，窗口全屏或显示
+    /// macOS 原生项目标签栏时为 0。
     ///
     /// [`TRAFFIC_LIGHTS_END`]: winc_theme::TRAFFIC_LIGHTS_END
     fn traffic_lights_end(&self) -> f32 {
+        #[cfg(target_os = "macos")]
+        if self.window.project_tab_bar {
+            return 0.0;
+        }
         #[cfg(target_os = "macos")]
         if let Some(lights) = &self.link.traffic_lights {
             return lights.end();
