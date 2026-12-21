@@ -1,3 +1,10 @@
+> [!NOTE]
+> **Unofficial Community Fork**: This repository is a fork of **[DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc)** (website: [winc.si](https://winc.si)) based on its stable `main` branch, not an original project. All core architecture and the vast majority of the codebase belong to the original DEEIX-AI team, and this fork strictly follows the `GPL-3.0-or-later` license.
+>
+> **Why this fork exists**: Due to product direction, upstream does not plan to add top multi-project window tabs to official builds (see upstream #785 / #729 / #2364). This branch only adds incremental macOS native multi-project top tab support (including Merge All Windows and restoring merged tab groups on relaunch), while keeping everything else in sync with upstream. If you do not need this feature, we strongly recommend downloading the official release from [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc) and supporting the original authors.
+>
+> **Downloads & Guide**: Prebuilt macOS `.dmg` packages are available in [Releases](https://github.com/reedzhen/Winc/releases). See [FORK_MACOS_TABS.md](./FORK_MACOS_TABS.md) for feature details, Gatekeeper instructions, and local build/sync usage.
+
 <p align="center">
   <img src="./crates/winc-app/assets/icon.svg" alt="winc" width="128" />
 </p>
