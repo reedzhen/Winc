@@ -1,3 +1,10 @@
+> [!NOTE]
+> **非原创社区分支声明**：本仓库基于开源项目 **[DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc)**（官网 [winc.si](https://winc.si)）的 `main` 稳定分支 Fork 而来，并非原创项目。核心架构与绝大部分代码版权归 DEEIX-AI 原作者团队所有，本仓库严格遵循 `GPL-3.0-or-later` 开源协议。
+>
+> **维护原因**：原作者出于产品定位暂不计划在官方版本中加入顶部多项目标签页切换（见原仓库 #785 / #729 / #2364）；本分支仅增量补充 macOS 原生多项目顶部 Tab 切换（含合并所有窗口与重启恢复标签组），其余功能完全同步上游。如无此需求，强烈建议直接前往 [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc) 下载官方版并支持原作者。
+>
+> **下载与说明**：macOS 多项目标签版安装包见 [Releases](https://github.com/reedzhen/Winc/releases)，功能详情、Gatekeeper 放行命令与本地构建说明见 [FORK_MACOS_TABS.md](./FORK_MACOS_TABS.md)。
+
 <p align="center">
   <img src="./crates/winc-app/assets/icon.svg" alt="winc" width="128" />
 </p>
