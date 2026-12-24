@@ -104,6 +104,11 @@ impl Winc {
                     let running = self.shared.lsp.borrow().running();
                     if running {
                         self.leave_screen();
+                    } else {
+                        // 在 `event_loop.exit()` 触发 `winit` 关闭窗口前先记录退出状态，
+                        // 避免 macOS 上 `[NSWindow close]` 拆散 `NSWindowTabGroup` 导致丢失分组。
+                        self.record_exit();
+                        self.left_screen = true;
                     }
                     return !running;
                 };
@@ -276,6 +281,10 @@ impl Winc {
     pub(super) fn record_windows(&mut self) {
         let stored = self.template.as_ref().and_then(|t| t.state_path.as_ref());
         if stored.is_none() || self.quitting.is_some() || self.left_screen {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if crate::macos::exit_tab_groups_captured() {
             return;
         }
         let active = self.active_editor_key();

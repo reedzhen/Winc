@@ -286,3 +286,53 @@ fn restore_windows_ignores_tab_groups_on_non_macos() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn advance_quit_records_exit_and_blocks_later_window_recording_without_lsp() {
+    let root = test_root("advance-quit-records-exit");
+    let (a, b) = (root.join("a"), root.join("b"));
+    for dir in [&a, &b] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let state_path = root.join("state.json");
+    let template = Template {
+        config_path: None,
+        state_path: Some(state_path.clone()),
+        backup_root: None,
+        themes: Arc::new(Themes::built_in()),
+    };
+    let mut winc = Winc::new(None, Some(template));
+    let mut app_a = app_in_folder(&a);
+    let mut app_b = app_in_folder(&b);
+    app_a.store.state_path = Some(state_path.clone());
+    app_b.store.state_path = Some(state_path.clone());
+    let key_a = winc.add_detached(app_a);
+    let key_b = winc.add_detached(app_b);
+    let folder_a = winc.app(key_a).session_key().unwrap();
+    let folder_b = winc.app(key_b).session_key().unwrap();
+    winc.set_active(key_b);
+
+    winc.app(key_a).request_quit();
+    let (_, exit) = winc.settle_for_test();
+    assert!(exit, "无运行中 LSP 时应结束事件循环");
+    assert!(winc.left_screen, "退出事件循环前应先落盘并标记离开界面");
+
+    let saved = State::load_from(&state_path);
+    assert_eq!(saved.last.as_ref(), Some(&folder_b));
+    assert_eq!(saved.others, vec![folder_a.clone()]);
+
+    // 模拟已保存了 tabGroups 后，winit 销毁窗口期间再触发 `record_windows` 不得覆写状态。
+    let expected_groups = vec![vec![folder_a, folder_b]];
+    let (_, res) = State::update(&state_path, &saved, |state| {
+        state.tab_groups = expected_groups.clone();
+    });
+    assert!(res.is_ok());
+
+    winc.tab_groups_dirty = true;
+    winc.record_windows();
+    winc_config::state_writer::flush();
+    let after = State::load_from(&state_path);
+    assert_eq!(after.tab_groups, expected_groups);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

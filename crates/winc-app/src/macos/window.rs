@@ -358,29 +358,70 @@ pub fn merge_all_project_windows(windows: &[&Window]) {
     }
 }
 
-/// 读取当前 `AppKit` 原生窗口标签分组，返回每个标签组按标签页顺序排列的
-/// [`WindowKey`](crate::winc::WindowKey) 列表。
+/// 应用即将退出（`applicationShouldTerminate:` 返回 `NSTerminateNow`）前抓取的原生窗口标签组
+/// 快照：每组按标签栏从左到右的顺序记录各 `NSWindow` 的原始指针地址。
 ///
-/// 通过 `tabGroup` 指针去重，仅返回包含 2 个及以上已知窗口的标签组。
-pub fn window_tab_groups(
-    windows: &[(crate::winc::WindowKey, &Window)],
-) -> Vec<Vec<crate::winc::WindowKey>> {
-    use std::collections::{HashMap, HashSet};
+/// `winit` 在 `applicationWillTerminate:` 中会先对所有窗口调用 `close` 再派发
+/// `ApplicationHandler::exiting`，而 `[NSWindow close]` 会将窗口移出其 `NSWindowTabGroup`；
+/// 提前快照可保证 `exiting` 阶段写回 `state.json` 时仍能准确映射回各项目路径（窗口关闭后
+/// `NSView.window` 仍指向同一个 `NSWindow` 对象）。
+static EXIT_TAB_GROUPS: Mutex<Option<Vec<Vec<usize>>>> = Mutex::new(None);
 
-    let mut by_ptr = HashMap::with_capacity(windows.len());
-    for &(key, window) in windows {
-        if let Some(ns_win) = ns_window(window) {
-            by_ptr.insert(std::ptr::from_ref(ns_win) as usize, key);
+/// 是否已在退出前抓取了原生窗口标签组快照。
+///
+/// 快照一旦建立，说明 `AppKit` 已确认终止应用，期间因 `winit` 关闭窗口触发的
+/// `WindowEvent::Destroyed` 不应再覆写运行期记录的 `tabGroups`。
+pub fn exit_tab_groups_captured() -> bool {
+    EXIT_TAB_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
+}
+
+/// 在 `applicationShouldTerminate:` 返回 `NSTerminateNow` 之前，从当前存活的 `NSApplication`
+/// 窗口中抓取全部原生标签页分组（按从左到右顺序记录 `NSWindow` 指针地址）。
+///
+/// 只能在主线程调用。
+pub(super) fn capture_exit_tab_groups() {
+    // SAFETY: 调用方保证在主线程调用；`sharedApplication`、`windows`、`count`、`objectAtIndex:`
+    // 均为 `AppKit` / `Foundation` 公开只读 API，所有对象指针均先判空再解引用，且 `index < count`。
+    let groups = unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let app_windows: *mut AnyObject = app
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |app| msg_send![app, windows]);
+        if let Some(app_windows) = app_windows.as_ref() {
+            let count: usize = msg_send![app_windows, count];
+            let mut live: Vec<&AnyObject> = Vec::with_capacity(count);
+            for index in 0..count {
+                let member: *mut AnyObject = msg_send![app_windows, objectAtIndex: index];
+                if let Some(win) = member.as_ref() {
+                    live.push(win);
+                }
+            }
+            collect_tab_group_ptrs(&live)
+        } else {
+            Vec::new()
         }
-    }
+    };
+    *EXIT_TAB_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(groups);
+}
+
+/// 从给定的 `NSWindow` 列表中读取当前 `AppKit` 原生标签分组，每组按标签栏从左到右的顺序返回
+/// 成员 `NSWindow` 指针地址，通过 `tabGroup` 指针去重，仅保留含 2 个及以上窗口的分组。
+///
+/// # Safety
+///
+/// 调用方必须在主线程调用，且 `ns_windows` 中每一项都必须是仍然存活的有效 `NSWindow`。
+unsafe fn collect_tab_group_ptrs(ns_windows: &[&AnyObject]) -> Vec<Vec<usize>> {
+    use std::collections::HashSet;
 
     let mut seen_groups = HashSet::new();
     let mut groups = Vec::new();
-    for &(_, window) in windows {
-        let Some(ns_win) = ns_window(window) else {
-            continue;
-        };
-        // SAFETY: `ns_win` 来自主线程上仍然存活的 `winit` 窗口；`tabGroup`、`windows`、
+    for &ns_win in ns_windows {
+        // SAFETY: 由调用方保证 `ns_win` 是主线程上有效的 `NSWindow`；`tabGroup`、`windows`、
         // `count` 与 `objectAtIndex:` 均为 `AppKit` / `Foundation` 公开只读 API，所有对象指针
         // 先判空再使用，`index` 严格小于 `count`。
         unsafe {
@@ -396,23 +437,80 @@ pub fn window_tab_groups(
                 continue;
             };
             let count: usize = msg_send![members, count];
-            let mut keys = Vec::with_capacity(count);
+            let mut ptrs = Vec::with_capacity(count);
             for index in 0..count {
                 let member: *mut AnyObject = msg_send![members, objectAtIndex: index];
-                if member.is_null() {
-                    continue;
-                }
-                if let Some(&key) = by_ptr.get(&(member as usize)) {
-                    keys.push(key);
+                if !member.is_null() {
+                    ptrs.push(member as usize);
                 }
             }
-            if keys.len() >= 2 {
-                groups.push(keys);
+            if ptrs.len() >= 2 {
+                groups.push(ptrs);
             }
         }
     }
-
     groups
+}
+
+/// 将 `NSWindow` 指针地址分组映射为已知的 [`WindowKey`](crate::winc::WindowKey) 分组，保持原
+/// 左右顺序并过滤未知、重复或剩余不足 2 个窗口的分组。
+fn resolve_tab_group_ptrs(
+    raw_groups: &[Vec<usize>],
+    by_ptr: &std::collections::HashMap<usize, crate::winc::WindowKey>,
+) -> Vec<Vec<crate::winc::WindowKey>> {
+    use std::collections::HashSet;
+
+    let mut seen_keys = HashSet::new();
+    let mut out = Vec::new();
+    for group in raw_groups {
+        let mut keys = Vec::with_capacity(group.len());
+        for ptr in group {
+            if let Some(&key) = by_ptr.get(ptr)
+                && !seen_keys.contains(&key)
+                && !keys.contains(&key)
+            {
+                keys.push(key);
+            }
+        }
+        if keys.len() >= 2 {
+            seen_keys.extend(keys.iter().copied());
+            out.push(keys);
+        }
+    }
+    out
+}
+
+/// 读取当前 `AppKit` 原生窗口标签分组，返回每个标签组按标签页顺序排列的
+/// [`WindowKey`](crate::winc::WindowKey) 列表。
+///
+/// 若应用已进入退出流程并提前抓取了分组快照，则优先按该快照映射，避免 `winit` 关闭窗口拆散
+/// `NSWindowTabGroup` 后读到空分组；其余时刻实时查询 `AppKit`。仅返回包含 2 个及以上已知窗口的
+/// 标签组。
+pub fn window_tab_groups(
+    windows: &[(crate::winc::WindowKey, &Window)],
+) -> Vec<Vec<crate::winc::WindowKey>> {
+    use std::collections::HashMap;
+
+    let mut by_ptr = HashMap::with_capacity(windows.len());
+    let mut ns_windows = Vec::with_capacity(windows.len());
+    for &(key, window) in windows {
+        if let Some(ns_win) = ns_window(window) {
+            by_ptr.insert(std::ptr::from_ref(ns_win) as usize, key);
+            ns_windows.push(ns_win);
+        }
+    }
+
+    if let Some(snapshot) = EXIT_TAB_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        return resolve_tab_group_ptrs(snapshot, &by_ptr);
+    }
+
+    // SAFETY: `ns_windows` 中的每一项均来自主线程上仍然存活的 `winit` 窗口。
+    let raw_groups = unsafe { collect_tab_group_ptrs(&ns_windows) };
+    resolve_tab_group_ptrs(&raw_groups, &by_ptr)
 }
 
 /// 窗口的红绿灯：窗口模式下放进顶栏并垂直居中，全屏时交还给 `AppKit`。
@@ -1010,4 +1108,41 @@ unsafe fn titlebar_container(view: &AnyObject) -> Option<&AnyObject> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::resolve_tab_group_ptrs;
+    use crate::winc::Winc;
+
+    #[test]
+    fn resolve_tab_group_ptrs_preserves_order_filters_unknown_and_dedups() {
+        let mut winc = Winc::new(None, None);
+        let k1 = winc.reserve().0;
+        let k2 = winc.reserve().0;
+        let k3 = winc.reserve().0;
+        let k4 = winc.reserve().0;
+
+        let by_ptr = HashMap::from([(0x100, k1), (0x200, k2), (0x300, k3), (0x400, k4)]);
+        let raw = vec![
+            // 未知指针被过滤，重复指针被去重，剩余 2 个按原顺序保留。
+            vec![0x999, 0x200, 0x200, 0x100],
+            // 未知指针过滤后只剩 1 个，退化丢弃（且不抢占后续分组对 k3 的归属）。
+            vec![0x300, 0x888],
+            // 与第一组重复的 0x100 被跳过，剩余 [k3, k4] 保留。
+            vec![0x100, 0x300, 0x400],
+            // 全部未知或空分组被忽略。
+            vec![],
+            vec![0x777, 0x666],
+        ];
+
+        assert_eq!(
+            resolve_tab_group_ptrs(&raw, &by_ptr),
+            vec![vec![k2, k1], vec![k3, k4]]
+        );
+        assert!(resolve_tab_group_ptrs(&raw, &HashMap::new()).is_empty());
+        assert!(resolve_tab_group_ptrs(&[], &by_ptr).is_empty());
+    }
 }

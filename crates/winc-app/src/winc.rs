@@ -1704,19 +1704,27 @@ impl ApplicationHandler<Envelope> for Winc {
                 | WindowEvent::MouseWheel { .. }
                 | WindowEvent::RedrawRequested
                 | WindowEvent::ModifiersChanged(_)
+                | WindowEvent::Destroyed
         ) {
             self.tab_groups_dirty = true;
         }
         // 右键菜单可以在没有焦点的窗口上弹出，菜单项选中的结果交给当前窗口：按下鼠标的窗口
-        // 也算当前窗口，菜单的结果才回到弹出它的那个窗口。
-        if matches!(
-            event,
-            WindowEvent::Focused(true)
-                | WindowEvent::MouseInput {
-                    state: ElementState::Pressed,
-                    ..
-                }
-        ) {
+        // 也算当前窗口，菜单的结果才回到弹出它的那个窗口。退出收尾期间 `winit` 逐个关闭窗口会
+        // 让系统自动聚焦相邻标签页，此时不得改写退出前真正的当前窗口。
+        #[cfg(target_os = "macos")]
+        let terminating = self.left_screen || crate::macos::exit_tab_groups_captured();
+        #[cfg(not(target_os = "macos"))]
+        let terminating = self.left_screen;
+        if !terminating
+            && matches!(
+                event,
+                WindowEvent::Focused(true)
+                    | WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        ..
+                    }
+            )
+        {
             self.activate(key);
         }
         // 光标同一时刻只位于一个窗口上：某个窗口在光标处位于最上层并收到移动时，其余仍认为光标

@@ -25,7 +25,8 @@ pub fn intercept_quit(allow: impl Fn() -> bool + Send + Sync + 'static) {
     }
 
     /// 实现 `- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender`：
-    /// 退出前询问是否允许退出。
+    /// 退出前询问是否允许退出；允许直接退出时先抓取当前原生项目标签页分组快照，避免 `winit` 在
+    /// `applicationWillTerminate:` 中先关闭窗口拆散 `NSWindowTabGroup`。
     extern "C-unwind" fn should_terminate(
         _this: *mut AnyObject,
         _cmd: Sel,
@@ -33,6 +34,9 @@ pub fn intercept_quit(allow: impl Fn() -> bool + Send + Sync + 'static) {
     ) -> usize {
         // NSTerminateCancel = 0，NSTerminateNow = 1。
         let allow = QUIT_HANDLER.get().is_none_or(|allow| allow());
+        if allow {
+            super::window::capture_exit_tab_groups();
+        }
         usize::from(allow)
     }
 
